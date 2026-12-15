@@ -21,6 +21,7 @@
 #define	GPIO_h
 
 #include <stdint.h>
+#include <pigpiod_if2.h>
 
 #define INPUT 0
 #define OUTPUT 1
@@ -86,6 +87,7 @@ private:
 	const char* chipdevname= "/dev/gpiochip0";
 	struct gpiod_line* gpiod_lines[GPIOD_MAX_LINE_DEFINITIONS];
 public:
+  int gpiod_pi;
 	struct gpiod_chip *chip;
 };
 
