@@ -84,7 +84,7 @@ public:
 	GPIOClass& operator=(const GPIOClass& other);
 
 private:
-  const int pi; // localhost or some other Pi
+  int pi; // localhost or some other Pi
 public:
   int gpiod_pi;
 };
