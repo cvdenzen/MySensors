@@ -6,7 +6,7 @@
  * network topology allowing messages to be routed to nodes.
  *
  * Created by Henrik Ekblad <henrik.ekblad@mysensors.org>
- * Copyright (C) 2013-2022 Sensnology AB
+ * Copyright (C) 2013-2019 Sensnology AB
  * Full contributor list: https://github.com/mysensors/MySensors/graphs/contributors
  *
  * Documentation: http://www.mysensors.org
@@ -21,7 +21,6 @@
 #define	GPIO_h
 
 #include <stdint.h>
-#include <pigpiod_if2.h>
 
 #define INPUT 0
 #define OUTPUT 1
@@ -29,7 +28,6 @@
 #define LOW 0
 #define HIGH 1
 
-#define GPIOD_MAX_LINE_DEFINITIONS 64
 /**
  * @brief GPIO class
  */
@@ -84,9 +82,7 @@ public:
 	GPIOClass& operator=(const GPIOClass& other);
 
 private:
-  int pi; // localhost or some other Pi
-public:
-  int gpiod_pi;
+  int pi;
 };
 
 extern GPIOClass GPIO;
