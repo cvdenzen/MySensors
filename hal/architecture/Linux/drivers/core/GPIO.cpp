@@ -33,13 +33,10 @@ GPIOClass GPIO = GPIOClass();
 GPIOClass::GPIOClass()
 {
 
-	// struct gpiod_line* gpiod_lines[GPIOD_MAX_LINE_DEFINITIONS];
-	// const char *chipdevname ;
-	// struct gpiod_chip *chip;
-	// Open GPIO chip
-	chip = gpiod_chip_open(chipdevname);
+  // if2
+  pi=pigpio_start(NULL,NULL); // local host
 	if (chip == NULL) {
-		logError("Failed to open chip %s\n",chipdevname);
+		logError("Failed to open pigpiod (pigpio_start)");
 	}
 
 	for (int i=0; i<GPIOD_MAX_LINE_DEFINITIONS; i++) {
@@ -50,13 +47,12 @@ GPIOClass::GPIOClass()
 
 GPIOClass::GPIOClass(const GPIOClass& other)
 {
-	chipdevname = other.chipdevname;
-	chip = other.chip;
+	pi = other.pi;
 }
 
 GPIOClass::~GPIOClass()
 {
-	gpiod_chip_close(chip);
+	pigpio_stop(pi);
 }
 
 void GPIOClass::pinMode(uint8_t pin, uint8_t mode)
@@ -67,16 +63,12 @@ void GPIOClass::pinMode(uint8_t pin, uint8_t mode)
 		return;
 	}
 
-	// Already defined?
-	if (gpiod_lines[pin] == NULL) {
-		gpiod_lines[pin] = gpiod_chip_get_line(chip, pin);
-	}
 	if (mode == OUTPUT) {
-		if (gpiod_line_request_output(gpiod_lines[pin],"mysgw",0) != 0) {
+		if (set_mode(pi,pin,PI_OUTPUT) != 0) {
 			logError("Failure gpiod_line_reques_output for pin %d",pin);
 			exit(1);
 		} else {
-			if (gpiod_line_request_input(gpiod_lines[pin],"mysgw") != 0) {
+			if (set_mode(pi,pin,PI_INPUT) != 0) {
 				logError("Failure gpiod_line_request_input for pin %d",pin);
 				exit(1);
 			}
@@ -86,12 +78,7 @@ void GPIOClass::pinMode(uint8_t pin, uint8_t mode)
 
 void GPIOClass::digitalWrite(uint8_t pin, uint8_t value)
 {
-	// Already defined?
-	if (gpiod_lines[pin] == NULL) {
-		gpiod_lines[pin] = gpiod_chip_get_line(chip, pin);
-		pinMode(pin,OUTPUT);
-	}
-	if (gpiod_line_set_value(gpiod_lines[pin],value) != 0) {
+	if (gpio_write(pi,pin,value) != 0) {
 		logError("Failure setting pin %d to value %d",pin,value);
 		exit(1);
 	}
@@ -99,25 +86,24 @@ void GPIOClass::digitalWrite(uint8_t pin, uint8_t value)
 
 uint8_t GPIOClass::digitalRead(uint8_t pin)
 {
-	// Already defined?
-	if (gpiod_lines[pin] == NULL) {
-		gpiod_lines[pin] = gpiod_chip_get_line(chip, pin);
-		pinMode(pin,INPUT);
-	}
 	uint8_t value;
-	value = gpiod_line_get_value(gpiod_lines[pin]);
+	value = gpio_read(pi,pin;
 	if (value > 1) {
 		logError("Failure getting value from pin %d",pin);
 		exit(1);
 	}
 	return value;
 }
-
+/*
+ ?
+*/
 uint8_t GPIOClass::digitalPinToInterrupt(uint8_t pin)
 {
 	return pin;
 }
-
+/*
+?
+*/
 GPIOClass& GPIOClass::operator=(const GPIOClass& other)
 {
 	if (this != &other) {

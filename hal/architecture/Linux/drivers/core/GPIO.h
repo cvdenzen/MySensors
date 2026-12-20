@@ -84,11 +84,9 @@ public:
 	GPIOClass& operator=(const GPIOClass& other);
 
 private:
-	const char* chipdevname= "/dev/gpiochip0";
-	struct gpiod_line* gpiod_lines[GPIOD_MAX_LINE_DEFINITIONS];
+  const int pi; // localhost or some other Pi
 public:
   int gpiod_pi;
-	struct gpiod_chip *chip;
 };
 
 extern GPIOClass GPIO;

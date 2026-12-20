@@ -1,3 +1,21 @@
+Carl
+On raspberry
+git clone https://github.com/cvdenzen/MySensors.git
+git switch carl-gpiod2
+cd MySensors
+make clean
+./configure \
+--my-transport=rfm69 \
+--my-gateway=mqtt \
+--my-controller-ip-address=127,0,0,1 \
+--my-rfm69-frequency=868 \
+--my-rfm69-cs-pin=25 \
+--my-mqtt-client-id=rpi4 \
+--my-mqtt-subscribe-topic-prefix="+/mysensors" \
+--my-mqtt-publish-topic-prefix="mysensors/all"
+make
+sudo make install
+
 MySensors Library v2.4.0-alpha
 
 Please visit www.mysensors.org for more information
