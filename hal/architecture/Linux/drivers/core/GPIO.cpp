@@ -24,7 +24,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
-#include <gpiod.h>
+#include <pigpiod_if2.h>
 #include "log.h"
 
 // Declare a single default instance
