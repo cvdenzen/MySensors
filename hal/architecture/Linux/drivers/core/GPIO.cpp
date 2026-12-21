@@ -15,6 +15,10 @@
 #include "GPIO.h"
 
 #include <gpiod.hpp>
+// edits
+#define DIRECTION_INPUT GPIOD_LINE_DIRECTIN_INPUT
+#define DIRECTION_OUTPUT GPIOD_LINE_DIRECTION_OUTPUT
+// end edits
 #include <memory>
 #include <map>
 #include <stdexcept>
