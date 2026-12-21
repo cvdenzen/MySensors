@@ -3,7 +3,8 @@
  * between your home built sensors/actuators and HA controller of choice.
  *
  * GPIO backend rewritten for the Linux character device GPIO interface
- * (libgpiod 1.6.x C++ bindings, /dev/gpiochip0) replacing /sys/class/gpio.
+ * (libgpiod 2.x C++ bindings, gpiod.hpp, /dev/gpiochip0) replacing
+ * /sys/class/gpio. Same public interface as the sysfs version.
  *
  * Copyright (C) 2013-2026 Sensnology AB
  * This program is free software; you can redistribute it and/or
@@ -20,23 +21,21 @@
 
 #include "log.h"
 
+static const char *GPIO_CHIP_DEVICE = "/dev/gpiochip0";
+static const char *GPIO_CONSUMER = "MySensors";
+
 // Declare a single default instance
 GPIOClass GPIO = GPIOClass();
 
-namespace
-{
-const char *GPIO_CHIP_DEVICE = "/dev/gpiochip0";
-const char *GPIO_CONSUMER = "MySensors";
-
-bool gpiod_initialized = false;
-
+// Shared chip handle. Not static: interrupt.cpp also uses it.
 gpiod::chip &getChip()
 {
 	static std::unique_ptr<gpiod::chip> chip;
-	if (!gpiod_initialized) {
+	static bool initialized = false;
+	if (!initialized) {
 		try {
 			chip.reset(new gpiod::chip(GPIO_CHIP_DEVICE));
-			gpiod_initialized = true;
+			initialized = true;
 		} catch (const std::exception &e) {
 			logError("Could not open %s: %s", GPIO_CHIP_DEVICE, e.what());
 			exit(1);
@@ -45,31 +44,32 @@ gpiod::chip &getChip()
 	return *chip;
 }
 
-// One requested line per pin, kept open between calls (same semantics as
-// the old exportedPins bookkeeping).
-std::map<uint8_t, std::shared_ptr<gpiod::line> > requestedLines;
-
-void requestLine(uint8_t pin, int direction, int defaultVal)
+namespace
 {
-	// Release a previous request first: a line cannot be re-requested
-	// with different settings while it is in use.
+// One active line_request per pin, kept open between calls (same semantics
+// as the old exportedPins bookkeeping). A new request on the same pin
+// releases the previous one first: a line cannot be re-requested with
+// different settings while it is in use.
+std::map<uint8_t, std::shared_ptr<gpiod::line_request> > requestedLines;
+
+void requestLine(uint8_t pin, gpiod::line::direction direction,
+                 gpiod::line::value defaultVal)
+{
 	requestedLines.erase(pin);
 
 	try {
-		std::shared_ptr<gpiod::line> line(
-		    new gpiod::line(getChip().get_line(pin)));
-
-		gpiod::line_request request;
-		request.consumer = GPIO_CONSUMER;
-		request.request_type = direction;
-
-		if (direction == gpiod::LINE_REQUEST_DIR_OUT) {
-			line->request(request, defaultVal);
-		} else {
-			line->request(request);
+		gpiod::line_settings settings;
+		settings.set_direction(direction);
+		if (direction == gpiod::line::DIRECTION_OUTPUT) {
+			settings.set_output_value(defaultVal);
 		}
 
-		requestedLines[pin] = line;
+		gpiod::request_builder builder = getChip().prepare_request();
+		builder.set_consumer(GPIO_CONSUMER);
+		builder.add_line_settings(pin, settings);
+
+		requestedLines[pin] = std::shared_ptr<gpiod::line_request>(
+		    new gpiod::line_request(builder.do_request()));
 	} catch (const std::exception &e) {
 		logError("gpiod: failed to request pin %u: %s", pin, e.what());
 		exit(1);
@@ -84,7 +84,7 @@ GPIOClass::GPIOClass()
 	// Number of lines available on the default chip, equivalent to the
 	// old gpiochip base/ngpio scan.
 	try {
-		lastPinNum = getChip().get_info().num_lines() - 1;
+		lastPinNum = getChip().get_num_lines() - 1;
 	} catch (const std::exception &e) {
 		logError("gpiod: could not read chip info from %s: %s",
 		         GPIO_CHIP_DEVICE, e.what());
@@ -101,8 +101,8 @@ GPIOClass::GPIOClass(const GPIOClass& other)
 {
 	lastPinNum = other.lastPinNum;
 
-	// Share the underlying chip handle; the requested-lines map is
-	// process-global state, like the old exportedPins was per-class state.
+	// The requested-lines map is process-global state, like the old
+	// exportedPins was per-class state.
 	exportedPins = new uint8_t[lastPinNum + 1];
 	for (int i = 0; i < lastPinNum + 1; ++i) {
 		exportedPins[i] = other.exportedPins[i];
@@ -111,8 +111,8 @@ GPIOClass::GPIOClass(const GPIOClass& other)
 
 GPIOClass::~GPIOClass()
 {
-	// Releasing all requested lines happens when the static map is
-	// destroyed; nothing to unexport with gpiod.
+	// All line requests are released when the static map is destroyed;
+	// nothing to unexport with gpiod.
 	requestedLines.clear();
 
 	delete[] exportedPins;
@@ -126,11 +126,11 @@ void GPIOClass::pinMode(uint8_t pin, uint8_t mode)
 	}
 
 	if (mode == PIN_INPUT) {
-		requestLine(pin, gpiod::LINE_REQUEST_DIR_IN, 0);
+		requestLine(pin, gpiod::line::DIRECTION_INPUT, gpiod::line::VALUE_INACTIVE);
 	} else {
 		// Drive LOW by default on request, like the old code which wrote
 		// the direction first and let value follow.
-		requestLine(pin, gpiod::LINE_REQUEST_DIR_OUT, 0);
+		requestLine(pin, gpiod::line::DIRECTION_OUTPUT, gpiod::line::VALUE_INACTIVE);
 	}
 
 	exportedPins[pin] = 1;
@@ -142,11 +142,12 @@ void GPIOClass::digitalWrite(uint8_t pin, uint8_t value)
 		return;
 	}
 	if (0 == exportedPins[pin]) {
-		pinMode(pin, PIN_OUTPUT);
+		pinMode(pin, OUTPUT);
 	}
 
 	try {
-		requestedLines[pin]->set_value(value ? 1 : 0);
+		requestedLines[pin]->set_value(pin,
+		    value ? gpiod::line::VALUE_ACTIVE : gpiod::line::VALUE_INACTIVE);
 	} catch (const std::exception &e) {
 		logError("digitalWrite: failed to write pin %u: %s", pin, e.what());
 	}
@@ -158,17 +159,17 @@ uint8_t GPIOClass::digitalRead(uint8_t pin)
 		return 0;
 	}
 	if (0 == exportedPins[pin]) {
-		pinMode(pin, PIN_INPUT);
+		pinMode(pin, INPUT);
 	}
 
-	int value = 0;
+	gpiod::line::value value = gpiod::line::VALUE_INACTIVE;
 	try {
-		value = requestedLines[pin]->get_value();
+		value = requestedLines[pin]->get_value(pin);
 	} catch (const std::exception &e) {
 		logError("digitalRead: failed to read pin %u: %s", pin, e.what());
-		value = 0;
+		value = gpiod::line::VALUE_INACTIVE;
 	}
-	return value;
+	return value == gpiod::line::VALUE_ACTIVE ? 1 : 0;
 }
 
 uint8_t GPIOClass::digitalPinToInterrupt(uint8_t pin)
