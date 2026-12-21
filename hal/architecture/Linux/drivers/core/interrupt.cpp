@@ -1,263 +1,195 @@
 /*
  * The MySensors Arduino library handles the wireless radio link and protocol
  * between your home built sensors/actuators and HA controller of choice.
- * The sensors forms a self healing radio network with optional repeaters. Each
- * repeater and gateway builds a routing tables in EEPROM which keeps track of the
- * network topology allowing messages to be routed to nodes.
  *
- * Created by Henrik Ekblad <henrik.ekblad@mysensors.org>
+ * GPIO backend rewritten for the Linux character device GPIO interface
+ * (libgpiod 1.6.x C++ bindings, /dev/gpiochip0) replacing /sys/class/gpio.
+ *
  * Copyright (C) 2013-2026 Sensnology AB
- * Full contributor list: https://github.com/mysensors/MySensors/graphs/contributors
- *
- * Documentation: http://www.mysensors.org
- * Support Forum: http://forum.mysensors.org
- *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
  * version 2 as published by the Free Software Foundation.
- *
- * Based on wiringPi Copyright (c) 2012 Gordon Henderson.
  */
 
-#include "interrupt.h"
-#include <pthread.h>
-#include <stdlib.h>
-#include <sys/ioctl.h>
-#include <stdio.h>
-#include <unistd.h>
-#include <poll.h>
-#include <string.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <errno.h>
-#include <sched.h>
+#include "GPIO.h"
+
+#include <gpiod.hpp>
+#include <memory>
+#include <map>
+#include <stdexcept>
+
+// Declared in GPIO.h or here; used by interrupt.cpp to share the chip handle.
+gpiod::chip &getChip();
+
 #include "log.h"
 
-struct ThreadArgs {
-	void (*func)();
-	int gpioPin;
-};
+static const char *GPIO_CHIP_DEVICE = "/dev/gpiochip0";
 
-volatile bool interruptsEnabled = true;
-static pthread_mutex_t intMutex = PTHREAD_MUTEX_INITIALIZER;
+// Declare a single default instance
+GPIOClass GPIO = GPIOClass();
 
-static pthread_t *threadIds[256] = {NULL};
-
-// sysFds:
-//	Map a file descriptor from the /sys/class/gpio/gpioX/value
-static int sysFds[256] = {
-	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-	    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-    };
-
-/*
- * Part of wiringPi: Simple way to get your program running at high priority
- * with realtime schedulling.
- */
-int piHiPri(const int pri)
+// Shared chip handle. Not static: interrupt.cpp also uses it.
+gpiod::chip &getChip()
 {
-	struct sched_param sched ;
-
-	memset (&sched, 0, sizeof(sched)) ;
-
-	if (pri > sched_get_priority_max (SCHED_RR)) {
-		sched.sched_priority = sched_get_priority_max (SCHED_RR) ;
-	} else {
-		sched.sched_priority = pri ;
-	}
-
-	return sched_setscheduler (0, SCHED_RR, &sched) ;
-}
-
-void *interruptHandler(void *args)
-{
-	int fd;
-	struct pollfd polls;
-	char c;
-	struct ThreadArgs *arguments = (struct ThreadArgs *)args;
-	int gpioPin = arguments->gpioPin;
-	void (*func)() = arguments->func;
-	delete arguments;
-
-	(void)piHiPri(55);	// Only effective if we run as root
-
-	if ((fd = sysFds[gpioPin]) == -1) {
-		logError("Failed to attach interrupt for pin %d\n", gpioPin);
-		return NULL;
-	}
-
-	// Setup poll structure
-	polls.fd     = fd;
-	polls.events = POLLPRI | POLLERR;
-
-	while (1) {
-		// Wait for it ...
-		int ret = poll(&polls, 1, -1);
-		if (ret < 0) {
-			logError("Error waiting for interrupt: %s\n", strerror(errno));
-			break;
-		}
-		// Do a dummy read to clear the interrupt
-		//	A one character read appars to be enough.
-		if (lseek (fd, 0, SEEK_SET) < 0) {
-			logError("Interrupt handler error: %s\n", strerror(errno));
-			break;
-		}
-		if (read (fd, &c, 1) < 0) {
-			logError("Interrupt handler error: %s\n", strerror(errno));
-			break;
-		}
-		// Call user function.
-		pthread_mutex_lock(&intMutex);
-		if (interruptsEnabled) {
-			pthread_mutex_unlock(&intMutex);
-			func();
-		} else {
-			pthread_mutex_unlock(&intMutex);
-		}
-	}
-
-	close(fd);
-
-	return NULL;
-}
-
-void attachInterrupt(uint8_t gpioPin, void (*func)(), uint8_t mode)
-{
-	FILE *fd;
-	char fName[40];
-	char c;
-	int count;
-
-	if (threadIds[gpioPin] == NULL) {
-		threadIds[gpioPin] = new pthread_t;
-	} else {
-		// Cancel the existing thread for that pin
-		pthread_cancel(*threadIds[gpioPin]);
-		// Wait a bit
-		usleep(1000);
-	}
-
-	// Export pin for interrupt
-	if ((fd = fopen("/sys/class/gpio/export", "w")) == NULL) {
-		logError("attachInterrupt: Unable to export pin %d for interrupt: %s\n", gpioPin, strerror(errno));
-		exit(1);
-	}
-	fprintf(fd, "%d\n", gpioPin);
-	fclose(fd);
-
-	// Wait a bit the system to create /sys/class/gpio/gpio<GPIO number>
-	usleep(1000);
-
-	snprintf(fName, sizeof(fName), "/sys/class/gpio/gpio%d/direction", gpioPin) ;
-	if ((fd = fopen (fName, "w")) == NULL) {
-		logError("attachInterrupt: Unable to open GPIO direction interface for pin %d: %s\n",
-		         gpioPin, strerror(errno));
-		exit(1) ;
-	}
-	fprintf(fd, "in\n") ;
-	fclose(fd) ;
-
-	snprintf(fName, sizeof(fName), "/sys/class/gpio/gpio%d/edge", gpioPin) ;
-	if ((fd = fopen(fName, "w")) == NULL) {
-		logError("attachInterrupt: Unable to open GPIO edge interface for pin %d: %s\n", gpioPin,
-		         strerror(errno));
-		exit(1) ;
-	}
-
-	switch (mode) {
-	case CHANGE:
-		fprintf(fd, "both\n");
-		break;
-	case FALLING:
-		fprintf(fd, "falling\n");
-		break;
-	case RISING:
-		fprintf(fd, "rising\n");
-		break;
-	case NONE:
-		fprintf(fd, "none\n");
-		break;
-	default:
-		logError("attachInterrupt: Invalid mode\n");
-		fclose(fd);
-		return;
-	}
-	fclose(fd);
-
-	if (sysFds[gpioPin] == -1) {
-		snprintf(fName, sizeof(fName), "/sys/class/gpio/gpio%d/value", gpioPin);
-		if ((sysFds[gpioPin] = open(fName, O_RDONLY)) < 0) {
-			logError("Error reading pin %d: %s\n", gpioPin, strerror(errno));
+	static std::unique_ptr<gpiod::chip> chip;
+	static bool initialized = false;
+	if (!initialized) {
+		try {
+			chip.reset(new gpiod::chip(GPIO_CHIP_DEVICE));
+			initialized = true;
+		} catch (const std::exception &e) {
+			logError("Could not open %s: %s", GPIO_CHIP_DEVICE, e.what());
 			exit(1);
 		}
 	}
-
-	// Clear any initial pending interrupt
-	ioctl(sysFds[gpioPin], FIONREAD, &count);
-	for (int i = 0; i < count; ++i) {
-		if (read(sysFds[gpioPin], &c, 1) == -1) {
-			logError("attachInterrupt: failed to read pin status: %s\n", strerror(errno));
-		}
-	}
-
-	struct ThreadArgs *threadArgs = new struct ThreadArgs;
-	threadArgs->func = func;
-	threadArgs->gpioPin = gpioPin;
-
-	// Create a thread passing the pin and function
-	pthread_create(threadIds[gpioPin], NULL, interruptHandler, (void *)threadArgs);
+	return *chip;
 }
 
-void detachInterrupt(uint8_t gpioPin)
+namespace
 {
-	// Cancel the thread
-	if (threadIds[gpioPin] != NULL) {
-		pthread_cancel(*threadIds[gpioPin]);
-		delete threadIds[gpioPin];
-		threadIds[gpioPin] = NULL;
-	}
+const char *GPIO_CONSUMER = "MySensors";
 
-	// Close filehandle
-	if (sysFds[gpioPin] != -1) {
-		close(sysFds[gpioPin]);
-		sysFds[gpioPin] = -1;
-	}
+// One requested line per pin, kept open between calls (same semantics as
+// the old exportedPins bookkeeping).
+std::map<uint8_t, std::shared_ptr<gpiod::line> > requestedLines;
 
-	FILE *fp = fopen("/sys/class/gpio/unexport", "w");
-	if (fp == NULL) {
-		logError("Unable to unexport pin %d for interrupt\n", gpioPin);
+void requestLine(uint8_t pin, int direction, int defaultVal)
+{
+	// Release a previous request first: a line cannot be re-requested
+	// with different settings while it is in use.
+	requestedLines.erase(pin);
+
+	try {
+		std::shared_ptr<gpiod::line> line(
+		    new gpiod::line(getChip().get_line(pin)));
+
+		gpiod::line_request request;
+		request.consumer = GPIO_CONSUMER;
+		request.request_type = direction;
+
+		if (direction == gpiod::LINE_REQUEST_DIR_OUT) {
+			line->request(request, defaultVal);
+		} else {
+			line->request(request);
+		}
+
+		requestedLines[pin] = line;
+	} catch (const std::exception &e) {
+		logError("gpiod: failed to request pin %u: %s", pin, e.what());
 		exit(1);
 	}
-	fprintf(fp, "%d", gpioPin);
-	fclose(fp);
+}
+} // namespace
+
+GPIOClass::GPIOClass()
+{
+	lastPinNum = 0;
+
+	// Number of lines available on the default chip, equivalent to the
+	// old gpiochip base/ngpio scan.
+	try {
+		lastPinNum = getChip().get_info().num_lines() - 1;
+	} catch (const std::exception &e) {
+		logError("gpiod: could not read chip info from %s: %s",
+		         GPIO_CHIP_DEVICE, e.what());
+		exit(1);
+	}
+
+	exportedPins = new uint8_t[lastPinNum + 1];
+	for (int i = 0; i < lastPinNum + 1; ++i) {
+		exportedPins[i] = 0;
+	}
 }
 
-void interrupts()
+GPIOClass::GPIOClass(const GPIOClass& other)
 {
-	pthread_mutex_lock(&intMutex);
-	interruptsEnabled = true;
-	pthread_mutex_unlock(&intMutex);
+	lastPinNum = other.lastPinNum;
+
+	// Share the underlying chip handle; the requested-lines map is
+	// process-global state, like the old exportedPins was per-class state.
+	exportedPins = new uint8_t[lastPinNum + 1];
+	for (int i = 0; i < lastPinNum + 1; ++i) {
+		exportedPins[i] = other.exportedPins[i];
+	}
 }
 
-void noInterrupts()
+GPIOClass::~GPIOClass()
 {
-	pthread_mutex_lock(&intMutex);
-	interruptsEnabled = false;
-	pthread_mutex_unlock(&intMutex);
+	// Releasing all requested lines happens when the static map is
+	// destroyed; nothing to unexport with gpiod.
+	requestedLines.clear();
+
+	delete[] exportedPins;
+	exportedPins = 0;
+}
+
+void GPIOClass::pinMode(uint8_t pin, uint8_t mode)
+{
+	if (pin > lastPinNum) {
+		return;
+	}
+
+	if (mode == PIN_INPUT) {
+		requestLine(pin, gpiod::LINE_REQUEST_DIR_IN, 0);
+	} else {
+		// Drive LOW by default on request, like the old code which wrote
+		// the direction first and let value follow.
+		requestLine(pin, gpiod::LINE_REQUEST_DIR_OUT, 0);
+	}
+
+	exportedPins[pin] = 1;
+}
+
+void GPIOClass::digitalWrite(uint8_t pin, uint8_t value)
+{
+	if (pin > lastPinNum) {
+		return;
+	}
+	if (0 == exportedPins[pin]) {
+		pinMode(pin, PIN_OUTPUT);
+	}
+
+	try {
+		requestedLines[pin]->set_value(value ? 1 : 0);
+	} catch (const std::exception &e) {
+		logError("digitalWrite: failed to write pin %u: %s", pin, e.what());
+	}
+}
+
+uint8_t GPIOClass::digitalRead(uint8_t pin)
+{
+	if (pin > lastPinNum) {
+		return 0;
+	}
+	if (0 == exportedPins[pin]) {
+		pinMode(pin, PIN_INPUT);
+	}
+
+	int value = 0;
+	try {
+		value = requestedLines[pin]->get_value();
+	} catch (const std::exception &e) {
+		logError("digitalRead: failed to read pin %u: %s", pin, e.what());
+		value = 0;
+	}
+	return value;
+}
+
+uint8_t GPIOClass::digitalPinToInterrupt(uint8_t pin)
+{
+	return pin;
+}
+
+GPIOClass& GPIOClass::operator=(const GPIOClass& other)
+{
+	if (this != &other) {
+		lastPinNum = other.lastPinNum;
+
+		delete[] exportedPins;
+		exportedPins = new uint8_t[lastPinNum + 1];
+		for (int i = 0; i < lastPinNum + 1; ++i) {
+			exportedPins[i] = other.exportedPins[i];
+		}
+	}
+	return *this;
 }

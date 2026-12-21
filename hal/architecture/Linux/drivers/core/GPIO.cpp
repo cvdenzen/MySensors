@@ -125,7 +125,7 @@ void GPIOClass::pinMode(uint8_t pin, uint8_t mode)
 		return;
 	}
 
-	if (mode == INPUT) {
+	if (mode == PIN_INPUT) {
 		requestLine(pin, gpiod::LINE_REQUEST_DIR_IN, 0);
 	} else {
 		// Drive LOW by default on request, like the old code which wrote
@@ -142,7 +142,7 @@ void GPIOClass::digitalWrite(uint8_t pin, uint8_t value)
 		return;
 	}
 	if (0 == exportedPins[pin]) {
-		pinMode(pin, OUTPUT);
+		pinMode(pin, PIN_OUTPUT);
 	}
 
 	try {
@@ -158,7 +158,7 @@ uint8_t GPIOClass::digitalRead(uint8_t pin)
 		return 0;
 	}
 	if (0 == exportedPins[pin]) {
-		pinMode(pin, INPUT);
+		pinMode(pin, PIN_INPUT);
 	}
 
 	int value = 0;
